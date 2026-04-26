@@ -1,0 +1,32 @@
+liquidation:
+  # Active markets to monitor (keys match MARKETS dict in liq_config.py)
+  active_markets:
+    - WBTC/USDC_86
+    - wstETH/USDC_86
+    - cbETH/USDC_86
+    - USDC/WETH_915
+    - wstETH/WETH_945
+
+  # Execution thresholds
+  min_net_profit_usd: 50.0       # skip opportunities below this
+  max_slippage_pct: 1.0          # max acceptable UniV3 swap slippage
+  gas_limit: 800000              # gas limit for liquidate() call
+  priority_fee_gwei: 2.0         # EIP-1559 priority tip
+
+  # Health factor trigger (slightly below 1.0 for rounding safety)
+  hf_trigger: 0.999
+
+  # Confirmation blocks before processing events (reorg safety)
+  confirmation_blocks: 2
+
+  # Block backfill chunk size for getLogs
+  backfill_chunk: 2000
+
+network:
+  chain_id: 1
+  poll_interval_sec: 0.5        # seconds between block polls
+  rpc_timeout_sec: 10
+
+logging:
+  level: INFO
+  format: "%(asctime)s %(levelname)-8s %(message)s"
