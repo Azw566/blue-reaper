@@ -35,16 +35,58 @@ from liq_config import (  # noqa: E402
 
 SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "1.5"))
 GAS_USD      = float(os.getenv("GAS_USD",      "40"))
-ETH_USD      = float(os.getenv("ETH_USD_BACKTEST", "3500"))
 # Alchemy free tier caps eth_getLogs at 10 blocks; use a public RPC for log
 # scanning and reserve the (archive-capable) primary RPC for historical
 # oracle.price() eth_calls. Override with LOGS_RPC if needed.
 LOGS_RPC     = os.getenv("LOGS_RPC", "https://ethereum-rpc.publicnode.com")
 CHUNK        = 49_000  # publicnode caps at 50k blocks per request
 
-# Per-loan-token USD price (collateral USD is derived via on-chain oracle,
-# so we only need the loan-token side). Skip markets whose loan isn't here.
-LOAN_USD = {"USDC": 1.0, "USDT": 1.0, "DAI": 1.0, "WETH": ETH_USD}
+# Stablecoin loan tokens: constant $1.
+_STABLE_ADDRS = {
+    Web3.to_checksum_address(TOKENS["USDC"]),
+    Web3.to_checksum_address(TOKENS["USDT"]),
+    Web3.to_checksum_address(TOKENS["DAI"]),
+}
+
+# Chainlink USD aggregators for volatile loan tokens (answer has 8 decimals).
+_CHAINLINK_LOAN_FEEDS = {
+    Web3.to_checksum_address(TOKENS["WETH"]): "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+    Web3.to_checksum_address(TOKENS["WBTC"]): "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c",
+}
+_CHAINLINK_AGG_ABI = [{
+    "name": "latestRoundData", "type": "function", "stateMutability": "view",
+    "inputs": [],
+    "outputs": [
+        {"name": "roundId",         "type": "uint80"},
+        {"name": "answer",          "type": "int256"},
+        {"name": "startedAt",       "type": "uint256"},
+        {"name": "updatedAt",       "type": "uint256"},
+        {"name": "answeredInRound", "type": "uint80"},
+    ],
+}]
+_loan_price_cache: dict[tuple[str, int], float] = {}
+
+
+def _get_loan_usd_price(w3: Web3, loan_addr: str, block: int) -> float | None:
+    """USD price for loan_addr at block. Returns None if unknown (event skipped)."""
+    if loan_addr in _STABLE_ADDRS:
+        return 1.0
+    key = (loan_addr, block)
+    if key in _loan_price_cache:
+        return _loan_price_cache[key]
+    feed_addr = _CHAINLINK_LOAN_FEEDS.get(loan_addr)
+    if feed_addr is None:
+        return None
+    try:
+        feed = w3.eth.contract(address=feed_addr, abi=_CHAINLINK_AGG_ABI)
+        _, answer, _, _, _ = feed.functions.latestRoundData().call(block_identifier=block)
+        price = answer / 1e8
+        _loan_price_cache[key] = price
+        return price
+    except Exception as e:
+        print(f"  ! Chainlink {loan_addr} @{block}: {e}")
+        return None
+
 
 ADDR_TO_SYMBOL = {Web3.to_checksum_address(a): s for s, a in TOKENS.items()}
 
@@ -107,15 +149,16 @@ def main(start: int, end: int, out_path: str | None = None) -> None:
 
         loan_sym = ADDR_TO_SYMBOL.get(m["loan"], "?")
         coll_sym = ADDR_TO_SYMBOL.get(m["coll"], "?")
-        if loan_sym not in LOAN_USD:
-            continue  # market we don't know how to price in USD
-
         loan_dec = TOKEN_DECIMALS.get(loan_sym, 18)
         repaid   = ev["args"]["repaidAssets"]
         seized   = ev["args"]["seizedAssets"]
         bad_debt = ev["args"]["badDebtAssets"]
         block    = ev["blockNumber"]
         caller   = ev["args"]["caller"]
+
+        loan_price_usd = _get_loan_usd_price(w3, m["loan"], block)
+        if loan_price_usd is None:
+            continue  # unknown loan token — no Chainlink feed registered
 
         # Morpho oracle returns price scaled by 1e36 so that
         # collateral_in_loan = seized * price / 1e36 (in loan-token base units)
@@ -127,8 +170,8 @@ def main(start: int, end: int, out_path: str | None = None) -> None:
             continue
 
         seized_in_loan = seized * price // (10 ** 36)
-        seized_usd = (seized_in_loan / 10 ** loan_dec) * LOAN_USD[loan_sym]
-        repaid_usd = (repaid         / 10 ** loan_dec) * LOAN_USD[loan_sym]
+        seized_usd = (seized_in_loan / 10 ** loan_dec) * loan_price_usd
+        repaid_usd = (repaid         / 10 ** loan_dec) * loan_price_usd
 
         gross = seized_usd - repaid_usd
         net   = gross * (1 - SLIPPAGE_PCT / 100.0) - GAS_USD

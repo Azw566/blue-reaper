@@ -184,14 +184,35 @@ def compute_max_seizable_collateral(
     lltv: int,
 ) -> int:
     """
-    Maximum collateral that can be seized in a single liquidation call.
-    Morpho allows seizing up to all collateral; but the repaid debt is bounded
-    by what makes the position healthy after liquidation.
+    Optimal collateral to seize to bring the position to HF≈1.0, capped at
+    full collateral (bad-debt case). Returns 0 for healthy positions.
 
-    For simplicity we return full collateral — off-chain caller should cap by
-    swap pool depth.
+    Derivation: set post-liquidation HF = 1.0 and solve for seize s:
+      (collateral - s) * oracle/1e36 * lltv/WAD = borrowed - s * oracle/1e36 / lif
+      => s = excess / (oracle/1e36 * (1/lif - lltv/WAD))
+    where excess = borrowed - collateral_capacity.
     """
-    return collateral
+    if borrow_shares == 0 or oracle_price == 0 or collateral == 0:
+        return 0
+
+    borrowed = to_assets_up(borrow_shares, total_borrow_assets, total_borrow_shares)
+    if borrowed == 0:
+        return 0
+
+    lif = compute_liquidation_incentive(lltv)
+    collateral_capacity = mul_div_down(
+        w_mul_down(collateral, lltv),
+        oracle_price,
+        10 ** 36,
+    )
+    if collateral_capacity >= borrowed:
+        return 0  # position is healthy
+
+    excess = borrowed - collateral_capacity
+    denom_f = oracle_price / (10 ** 36) * (1.0 / lif - lltv / WAD)
+    if denom_f <= 0:
+        return collateral  # deep bad-debt: lif too small to restore HF, seize all
+    return min(int(excess / denom_f), collateral)
 
 
 def estimate_profit_usd(

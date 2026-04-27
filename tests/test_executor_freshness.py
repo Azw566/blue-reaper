@@ -37,19 +37,27 @@ def _aggregator_returning(updated_at: int):
 
 
 class TestOracleFreshness:
-    def test_no_feeds_skips_check(self):
+    def test_recognized_oracle_zero_feeds_skips_check(self):
+        # MorphoChainlinkOracleV2 with all-zero feed addresses → pass (no external deps)
         executor, _ = _make_executor()
-        executor._oracle_feeds_cache["0xoracle"] = []
+        executor._oracle_feeds_cache["0xoracle"] = ([], True)
         with patch("liq_executor.Web3.to_checksum_address", side_effect=lambda a: a):
             ok, reason = executor._check_oracle_freshness({"oracle": "0xoracle"})
         assert ok is True
-        assert "no chainlink" in reason
+        assert "zero" in reason
+
+    def test_unrecognized_oracle_blocks(self):
+        # Unknown oracle type (Pyth, Redstone, …): fail-closed
+        executor, _ = _make_executor()
+        executor._oracle_feeds_cache["0xoracle"] = ([], False)
+        with patch("liq_executor.Web3.to_checksum_address", side_effect=lambda a: a):
+            ok, reason = executor._check_oracle_freshness({"oracle": "0xoracle"})
+        assert ok is False
+        assert "unrecognized" in reason
 
     def test_stale_feed_blocks(self):
         executor, w3 = _make_executor()
-        # Pre-populate cache so we skip discovery
-        executor._oracle_feeds_cache["0xoracle"] = [STALE_FEED]
-        # Aggregator reports an `updatedAt` from 2 hours ago — older than 3600s heartbeat
+        executor._oracle_feeds_cache["0xoracle"] = ([STALE_FEED], True)
         stale_ts = int(time.time()) - 7200
         w3.eth.contract.return_value = _aggregator_returning(stale_ts)
         with patch("liq_executor.Web3.to_checksum_address", side_effect=lambda a: a):
@@ -59,8 +67,8 @@ class TestOracleFreshness:
 
     def test_fresh_feed_passes(self):
         executor, w3 = _make_executor()
-        executor._oracle_feeds_cache["0xoracle"] = [FRESH_FEED]
-        fresh_ts = int(time.time()) - 60  # 1 min ago
+        executor._oracle_feeds_cache["0xoracle"] = ([FRESH_FEED], True)
+        fresh_ts = int(time.time()) - 60
         w3.eth.contract.return_value = _aggregator_returning(fresh_ts)
         with patch("liq_executor.Web3.to_checksum_address", side_effect=lambda a: a):
             ok, reason = executor._check_oracle_freshness({"oracle": "0xoracle"})
@@ -69,11 +77,9 @@ class TestOracleFreshness:
 
     def test_one_stale_among_many_blocks(self):
         executor, w3 = _make_executor()
-        executor._oracle_feeds_cache["0xoracle"] = [FRESH_FEED, STALE_FEED]
+        executor._oracle_feeds_cache["0xoracle"] = ([FRESH_FEED, STALE_FEED], True)
         fresh_ts = int(time.time()) - 60
         stale_ts = int(time.time()) - 7200
-
-        # Return fresh for first call, stale for second
         contracts = [_aggregator_returning(fresh_ts), _aggregator_returning(stale_ts)]
         w3.eth.contract.side_effect = contracts
         with patch("liq_executor.Web3.to_checksum_address", side_effect=lambda a: a):
@@ -83,7 +89,7 @@ class TestOracleFreshness:
 
     def test_rpc_failure_treated_as_stale(self):
         executor, w3 = _make_executor()
-        executor._oracle_feeds_cache["0xoracle"] = [STALE_FEED]
+        executor._oracle_feeds_cache["0xoracle"] = ([STALE_FEED], True)
         bad = MagicMock()
         bad.functions.latestRoundData.return_value.call.side_effect = Exception("revert")
         w3.eth.contract.return_value = bad
@@ -94,7 +100,6 @@ class TestOracleFreshness:
 
     def test_discover_filters_zero_addresses(self):
         executor, w3 = _make_executor()
-        # Build a fake oracle contract whose feed getters return: addr, 0x0, addr, 0x0
         oracle = MagicMock()
         getter_returns = {
             "BASE_FEED_1":  FRESH_FEED,
@@ -109,5 +114,22 @@ class TestOracleFreshness:
         oracle.functions = {n: make_fn(n) for n in getter_returns}
         w3.eth.contract.return_value = oracle
         with patch("liq_executor.Web3.to_checksum_address", side_effect=lambda a: a):
-            feeds = executor._discover_oracle_feeds("0xoracle")
+            feeds, recognized = executor._discover_oracle_feeds("0xoracle")
         assert feeds == [FRESH_FEED, STALE_FEED]
+        assert recognized is True
+
+    def test_discover_unknown_oracle_not_recognized(self):
+        # All 4 getters raise → oracle is not a MorphoChainlinkOracleV2
+        executor, w3 = _make_executor()
+        oracle = MagicMock()
+        oracle.functions.__getitem__ = MagicMock(side_effect=Exception("no such fn"))
+        # Make each getter call raise
+        for name in ("BASE_FEED_1", "BASE_FEED_2", "QUOTE_FEED_1", "QUOTE_FEED_2"):
+            fn = MagicMock()
+            fn.return_value.call.side_effect = Exception("revert")
+            oracle.functions[name] = fn
+        w3.eth.contract.return_value = oracle
+        with patch("liq_executor.Web3.to_checksum_address", side_effect=lambda a: a):
+            feeds, recognized = executor._discover_oracle_feeds("0xoracle")
+        assert feeds == []
+        assert recognized is False

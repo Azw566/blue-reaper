@@ -150,17 +150,16 @@ These are the REAL oracle addresses — the original guesses were wrong.
 | wstETH/WETH 94.5% | $5M | `0xbD60A6770b27E084E8617335ddE769241B0e71D8` | `0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC` | `0xd0e50cdac92fe2172043f5e0c36532c6369d24947e40968f34a5e8819ca9ec5d` |
 | cbETH/USDC 86% | low | `0xDddd770BADd886dF3864029e4B377B5F6a2B6b83` ⚠ | `0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC` | `0xdc3c7f4442b03efb0c` |
 
-⚠ **cbETH/USDC oracle in this table matches WBTC/USDC's** — almost certainly
-a copy-paste error in the original table source. Different price feeds shouldn't
-share an oracle. `liq_config.py` keeps the prior value `0x1C0b…c69E` until
-re-verified against the Morpho API. **Do not propagate the table value blindly.**
-
-**Oracle update status (2026-04 session):**
+**Oracle update status (2026-04-27 — verified against Morpho API + on-chain):**
 - ✅ wstETH/USDC 86% — fixed in `liq_config.py`
 - ✅ WBTC/USDC 86%  — fixed in `liq_config.py`
-- ⚠ cbETH/USDC 86%  — left at prior value, see warning above
+- 🚫 cbETH/USDC 86%  — **broken by construction**. The market was created with
+  the WBTC/USDC oracle (`0xDddd...`). `price()` returns BTC/USD scale (~$76k),
+  not cbETH/USDC. Liquidations would be mis-priced. **Stays disabled permanently.**
+- 🚫 USDC/WETH 91.5% — **market does not exist on mainnet** (Morpho API returns
+  empty). Stays disabled permanently.
 - ❌ wstETH/USDT, WBTC/USDT, wstETH/WETH 96.5% — not yet added as markets
-  (config currently tracks 5 markets; add these 3 when expanding coverage)
+  (config currently tracks 3 active markets; add these when expanding coverage)
 
 ---
 
@@ -228,77 +227,118 @@ adjustment needed.
     `tests/test_flashbots.py` (7), `tests/test_executor_pending.py` (5), and
     `tests/test_executor_sizing.py` (5). `make test` → **55/55 pass**.
 
-### What needs to happen next
+**What was fixed in the 2026-04-26 economics + robustness pass:**
+- `make test` → **63/63 pass** (8 new tests for sizing + freshness)
+- **#5** `_estimate_profit` now derives collateral USD price from `opp.oracle_price`
+  instead of hardcoded WBTC/LST ratios. Fixes ~50% undercount on WBTC opps.
+- **#6** `compute_max_seizable_collateral` computes optimal seize to HF≈1.0 via
+  closed-form formula; caps at full collateral for bad-debt positions.
+- **#7** `_dynamic_priority_fee_wei()` reads `eth_feeHistory(20, 'latest', [90])`
+  p90; floors at `PRIORITY_FEE_GWEI` config value.
+- **#8** `_estimate_eth_price` reads Chainlink ETH/USD feed directly
+  (`CHAINLINK_ETH_USD = 0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419`); heartbeat-
+  checked; falls back to oracle-derived price.
+- **#9** Wallet ETH balance checked in `_send_transaction` before signing;
+  WARN + skip if insufficient for `max_fee × GAS_LIMIT`.
+- **#10** Zero-collateral guard in `execute()` prevents `InconsistentInput` revert;
+  bad-debt mode (collat_val < borrowed) logged and proceeds (LIF covers repayment).
+- **#11** `MorphoIndexer.save_snapshot()` / `_load_snapshot()` persists borrower set
+  and `_last_processed_block` to `data/indexer_snapshot.json`. Saved every 100 blocks
+  in `poll()` and on SIGTERM. Eliminates genesis re-scan on restart.
+- **#12** `_discover_oracle_feeds` returns `(feeds, recognized)`. Unrecognized oracle
+  type (Pyth, Redstone, etc.) now fails-closed instead of skipping the check.
+- **#13** Multi-block Flashbots submission documented as intentional in code.
+- **#14** `self._nonce` in-process cache; increments on sign, resets to `None` on
+  mined/reverted receipt. Prevents nonce collision when two opps fire same block.
+- **#16** `_estimate_profit` subtracts 30% Flashbots bid budget when `USE_FLASHBOTS=1`.
+- **LOGS_RPC routing** (done earlier): `MorphoIndexer` accepts `logs_w3`; `liq_bot`
+  constructs separate `Web3` instance for `eth_getLogs` via `LOGS_RPC` env (default
+  publicnode). Fixes silent zero-indexing on Alchemy free tier.
 
-#### Step 0 — Validate the hypothesis before more contract work (recommended first)
+---
 
-Before finishing the contract + Foundry test, confirm the opportunity is real
-and capturable. Token-cheap, code-cheap, no on-chain action.
+### What needs to happen next (2026-04-26 state)
+
+#### YOU — Required before mainnet deploy
+
+**1. Run crash-window backtest (ISSUES.md #4 — highest priority)**
+
+The 30d calm-window result showed one liquidator capturing 144% of net, but that
+window had no major price crash. Liquidations concentrate during volatility. Run
+before deciding whether to deploy:
 
 ```bash
-# Backtest a window of Morpho Blue liquidations on mainnet (read-only)
-python scripts/backtest_liquidations.py <start_block> <end_block> out/30d.csv
+# 2024-08-05 ETH unwind (~block 20460000–20466000, ~24h, ~5% ETH drawdown)
+LOGS_RPC=https://ethereum-rpc.publicnode.com \
+  python scripts/backtest_liquidations.py 20460000 20466000 out/crash.csv
 ```
 
-`scripts/backtest_liquidations.py` (~140 LoC) does:
-- Pulls all `Liquidate` events in the window via `eth_getLogs` (chunked).
-- Resolves unknown market_ids via `idToMarketParams()` (cached).
-- Prices each event at its block via the market oracle (one `eth_call`/event).
-- Applies pessimistic slippage (`SLIPPAGE_PCT`, default 1.5%) + flat gas
-  (`GAS_USD`, default $40).
-- Reports: per-market count/gross/net $; top-10 liquidators with $ share;
-  count of blocks with >1 distinct liquidator (contested-block proxy).
-- Optional per-event CSV for deeper slicing.
+Decision rule: if top-3 liquidators still capture >80% of net on a crash day →
+mainnet is MEV-saturated, evaluate Base/Arbitrum Morpho instead. If you see
+long-tail distribution → proceed to deploy.
 
-**Decision rule from the output:**
-- Top 3 callers capture >80% of net $ → MEV-saturated; pivot to lower-TVL or
-  newer markets, or shelve mainnet and consider an L2.
-- Long-tail of small wins across many callers → opportunity is real; proceed
-  to contract fix (Step 1).
-- One or two outlier events dominate → unstable income; not worth bot infra.
+Note: fix #17 first (see below) to avoid 35 skipped events distorting the count.
 
-**Known caveats baked in (read before trusting numbers):**
-- WETH/wstETH/cbETH/rETH priced via flat env var `ETH_USD_BACKTEST`. Fine for
-  order-of-magnitude; for rigor, fetch Chainlink `latestRoundData` per block.
-- Markets with non-stable, non-WETH loan tokens are skipped (no USD reference).
-- Race not modeled — every event counted as if we'd have won. Use top-callers
-  + contested-blocks numbers as the race-intensity proxy.
-- Flat $40 gas undercounts congestion windows (when liquidations actually fire).
+**2. Verify real oracle addresses for disabled markets (ISSUES.md #1, #2)**
 
-#### Step 1 — Finish the contract fix ✅ DONE (2026-04)
-Contract `liquidate()` is 7-arg with `flashAmount` between `repaidShares` and
-`swapPath`. `_cbRepaidShares` callback storage exists and is cleaned up. Dead
-`_estimateFlashAmount` / `_getStoredRepaidShares` stubs removed.
+Two markets are disabled in `liq_config.py` until oracle addresses are confirmed:
+- `cbETH/USDC 86%` — current value `0x1C0b4537f13E2b5Ebf977aE7b74d7f2e1326c69E` unverified
+- `USDC/WETH 91.5%` — address looks like copy-paste mutation of wstETH/USDC oracle
 
-#### Step 2 — Update liq_config.py ⚠ PARTIAL (2026-04)
-- ✅ wstETH/USDC oracle fixed
-- ✅ WBTC/USDC oracle fixed
-- ⚠ cbETH/USDC oracle left at prior value (see warning under the oracle table)
-- ❌ wstETH/USDT / WBTC/USDT / wstETH/WETH 96.5% — not yet added as markets
-
-#### Step 3 — Update the fork test ✅ DONE (2026-04)
-Oracle fixed; `flashAmount` threaded through all three `liquidator.liquidate(...)`
-call sites; the underwater test computes it inline via the LIF formula
-(`flashAmt = seize × crashedPrice / 1e36 × WAD / lifWad × 1.005`).
-
-#### Step 4 — Run and verify ✅ DONE (2026-04-26)
+Verify via Morpho API:
 ```bash
-make test          # ✅ 32/32 Python pass
-make test-fork     # ✅ 8/8 Foundry pass — underwater test nets 12,140 USDC
+curl "https://blue-api.morpho.org/graphql" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"{ markets(where:{uniqueKey_in:[\"0xdc3c7f44...\"]}) { items { uniqueKey oracle { address } } } }"}'
 ```
-LIF buffer at 0.5% holds. No adjustment required.
+Then tell Claude: "oracle for cbETH/USDC is 0x..." and the markets get re-enabled.
+
+**3. Deploy sequence (after backtest confirms viability)**
+
+```bash
+# Generate a dedicated bot wallet (never use personal key)
+cast wallet new
+
+# Fill .env
+PRIVATE_KEY=<new wallet key>
+FLASHBOTS_AUTH_KEY=<any random ECDSA key — not the wallet key>
+LIQUIDATOR_ADDRESS=   # fill after step 2 below
+
+# Local fork dry-run
+make fork             # terminal 1
+make deploy-fork      # terminal 2 — prints LIQUIDATOR_ADDRESS
+# set LIQUIDATOR_ADDRESS in .env
+make bot-fork         # verify detection logs appear
+
+# Mainnet
+# Fund wallet with 0.1 ETH first
+make deploy-mainnet   # prints LIQUIDATOR_ADDRESS
+# set LIQUIDATOR_ADDRESS in .env
+make bot
+```
+
+---
+
+---
 
 #### Step 0 backtest result (2026-04-26 — quiet 30d window, blocks 24748392–24964392)
 - 135 events / 30d, 100 priced; total **net $5,626** after 1.5% slippage + $40 gas/event
 - `0x4aA734eD9591F10D8492A2B75A4Cf6914ED35e8D` alone captured $8,143 net
   (144% of total — most other liquidators lost money on small events)
 - 0/100 contested blocks (no two distinct liquidators in same block)
-- **Decision rule says "one outlier dominates → unstable income; not worth bot
-  infra"** — but this was a calm window with no major price crash. Re-run over
-  a known crash window (e.g. a multi-percent ETH drawdown day) before shelving.
-- Caveats: 35/135 events were skipped (loan token not in `LOAN_USD`); many
-  market labels show `?/X` because `TOKENS` map is small. Expanding both would
-  improve coverage.
+- **Verdict: inconclusive** — calm window with no major price crash. Re-run
+  over a known crash window before deciding to deploy or shelve.
+- Caveats: 35/135 events skipped (loan token not in `LOAN_USD`); many market
+  labels show `?/X` (small TOKENS map). Fix #17 before re-running.
+
+---
+
+#### Steps 1–4 (historical reference)
+- ✅ **Step 1** Contract fix — `liquidate()` is 7-arg with `flashAmount`; done 2026-04
+- ✅ **Step 2** `liq_config.py` — wstETH/USDC + WBTC/USDC oracles fixed; cbETH/USDC +
+  USDC/WETH disabled pending oracle verification
+- ✅ **Step 3** Fork test — `flashAmount` threaded through all call sites; LIF formula correct
+- ✅ **Step 4** `make test` 63/63 · `make test-fork` 8/8 (12,140 USDC profit on fork)
 
 ---
 
@@ -347,14 +387,27 @@ make test-fork
 ## .env template
 
 ```
+# ── Mainnet ──────────────────────────────────────────────────────────────────
 RPC_URL=https://eth-mainnet.g.alchemy.com/v2/YOUR_KEY
 SEPOLIA_RPC_URL=https://eth-sepolia.g.alchemy.com/v2/YOUR_KEY
 RPC_URL_FALLBACK=https://rpc.ankr.com/eth
 CHAIN_ID=1
-PRIVATE_KEY=          # dedicated bot wallet — NOT personal
-LIQUIDATOR_ADDRESS=   # fill after deploy
+PRIVATE_KEY=              # dedicated bot wallet — NOT personal
+LIQUIDATOR_ADDRESS=       # fill after deploy-mainnet
 ETHERSCAN_API_KEY=
-# Flashbots — required on mainnet to avoid public-mempool sandwich risk
+
+# ── Base ─────────────────────────────────────────────────────────────────────
+BASE_RPC_URL=https://base-mainnet.g.alchemy.com/v2/YOUR_KEY
+BASE_LIQUIDATOR_ADDRESS=  # fill after deploy-base
+BASESCAN_API_KEY=
+
+# ── Arbitrum ─────────────────────────────────────────────────────────────────
+ARB_RPC_URL=https://arb-mainnet.g.alchemy.com/v2/YOUR_KEY
+ARB_LIQUIDATOR_ADDRESS=   # fill after deploy-arb
+ARBISCAN_API_KEY=
+
+# ── Shared ───────────────────────────────────────────────────────────────────
+# Flashbots — mainnet only; L2s use public mempool (sequencer-based, less MEV)
 USE_FLASHBOTS=1                   # auto-set by CHAIN_ID==1 if unset
 FLASHBOTS_AUTH_KEY=               # any random ECDSA key; NOT the wallet key
 FLASHBOTS_RELAY_URL=https://relay.flashbots.net
@@ -367,13 +420,23 @@ LOGS_RPC=                         # backtester only; defaults to publicnode
 
 ## Go-live checklist
 
-- [x] Fix contract + test (Step 1–3 above) — done 2026-04
-- [ ] **(recommended first)** Run Step 0 backtest; decide whether to proceed
-- [ ] `make test-fork` passes end-to-end
-- [ ] Add Flashbots bundle submission to liq_executor.py
-- [ ] Add partial liquidation sizing (cap by UniV3 pool depth)
-- [ ] Add oracle staleness check (Chainlink heartbeat)
-- [ ] Add wallet ETH balance pre-check + gas-price escalation under competition
-- [ ] Fill PRIVATE_KEY in .env (dedicated wallet)
-- [ ] `make fork` → `make deploy-fork` → `make bot-fork` (zero-cost dry run)
+- [x] Fix contract + test (Steps 1–3) — done 2026-04
+- [x] `make test-fork` passes end-to-end — 8/8 Foundry, 12,140 USDC profit on fork
+- [x] Flashbots bundle submission — `_send_flashbots_bundle` with relay sim
+- [x] Partial liquidation sizing — `_cap_seize_by_pool_depth` via QuoterV2
+- [x] Oracle staleness check — `_check_oracle_freshness`, fail-closed
+- [x] Wallet ETH balance pre-check — `_send_transaction` guard
+- [x] Dynamic priority fee — `_dynamic_priority_fee_wei()` reads p90 feeHistory
+- [x] Oracle-derived collateral pricing — `_estimate_profit` uses `opp.oracle_price`
+- [x] Optimal liquidation sizing — `compute_max_seizable_collateral` formula
+- [x] Chainlink ETH/USD — direct feed read in `_estimate_eth_price`
+- [x] Indexer snapshot — save/load to `data/indexer_snapshot.json`
+- [x] Nonce manager — in-process cache, reset on receipt
+- [x] Flashbots bid deduction — 30% budget subtracted when `USE_FLASHBOTS=1`
+- [x] LOGS_RPC split — indexer uses publicnode for getLogs, Alchemy for eth_call
+- [x] **Fix #17** (backtester: per-block Chainlink price for WETH/WBTC loan tokens)
+- [x] **cbETH/USDC + USDC/WETH oracle verification** (ISSUES #1/#2): both markets permanently disabled — cbETH market has WBTC oracle baked in (broken by construction); USDC/WETH doesn't exist on mainnet
+- [ ] **Run crash-window backtest** — e.g. block 20460000–20466000; decide go/no-go
+- [ ] Fill `PRIVATE_KEY` + `FLASHBOTS_AUTH_KEY` in `.env` (dedicated wallet, never personal)
+- [ ] `make fork` → `make deploy-fork` → `make bot-fork` (zero-cost local dry run)
 - [ ] Fund wallet 0.1 ETH → `make deploy-mainnet` → `make bot`

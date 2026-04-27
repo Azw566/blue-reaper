@@ -19,6 +19,7 @@ from morpho_health import (
     compute_health_factor,
     is_liquidatable,
     compute_liquidation_incentive,
+    compute_max_seizable_collateral,
     estimate_profit_usd,
 )
 
@@ -223,3 +224,64 @@ class TestEstimateProfit:
             gas_cost_usd         = 30.0,
         )
         assert profit < 0
+
+
+# ---------------------------------------------------------------------------
+# Liquidation sizing — compute_max_seizable_collateral
+# ---------------------------------------------------------------------------
+
+class TestMaxSeizableCollateral:
+    # wstETH/USDC 86%: 1 wstETH = 3000 USDC
+    # oracle = 3000e6 * 1e36 / 1e18 = 3000 * 1e24
+    LLTV     = int(0.86 * WAD)
+    ORACLE   = 3000 * 10 ** 24
+    COLLAT   = 1 * WAD  # 1 wstETH (18 dec)
+    MAX_BORR = int(0.86 * 3000 * 10 ** 6)  # max borrowable: 2580 USDC raw
+
+    def _params(self, borrowed_raw: int):
+        shares = borrowed_raw * WAD
+        return (self.COLLAT, shares, borrowed_raw, shares, self.ORACLE, self.LLTV)
+
+    def test_healthy_position_returns_zero(self):
+        # Borrow 2000 USDC — well below max 2580, HF ≈ 1.29
+        result = compute_max_seizable_collateral(*self._params(2000 * 10 ** 6))
+        assert result == 0
+
+    def test_slightly_liquidatable_seizes_partial(self):
+        # HF ≈ 0.95 → borrowed = 2580/0.95 ≈ 2716 USDC
+        borrowed = int(self.MAX_BORR / 0.95)
+        result = compute_max_seizable_collateral(*self._params(borrowed))
+        assert 0 < result < self.COLLAT
+
+    def test_deep_bad_debt_seizes_all(self):
+        # HF ≈ 0.80 → borrowed = 2580/0.80 = 3225 USDC
+        # lif at 86% ≈ 1.044 → optimal seize > collateral → cap to collateral
+        borrowed = int(self.MAX_BORR / 0.80)
+        result = compute_max_seizable_collateral(*self._params(borrowed))
+        assert result == self.COLLAT
+
+    def test_no_borrow_shares_returns_zero(self):
+        result = compute_max_seizable_collateral(self.COLLAT, 0, 0, 0, self.ORACLE, self.LLTV)
+        assert result == 0
+
+    def test_zero_collateral_returns_zero(self):
+        result = compute_max_seizable_collateral(0, WAD, WAD, WAD, self.ORACLE, self.LLTV)
+        assert result == 0
+
+    def test_optimal_seize_restores_hf(self):
+        # At HF=0.95, verify post-seize HF is approximately 1.0
+        borrowed = int(self.MAX_BORR / 0.95)
+        seize = compute_max_seizable_collateral(*self._params(borrowed))
+        assert seize > 0
+        # Post-seize state
+        from morpho_health import compute_liquidation_incentive, compute_health_factor, mul_div_down, w_mul_down
+        lif = compute_liquidation_incentive(self.LLTV)
+        repaid = int(seize * self.ORACLE / 1e36 / lif)
+        remaining_collat = self.COLLAT - seize
+        remaining_shares = (borrowed - repaid) * WAD
+        remaining_tba = borrowed - repaid
+        hf_after = compute_health_factor(
+            remaining_collat, remaining_shares, remaining_tba, remaining_shares,
+            self.ORACLE, self.LLTV,
+        )
+        assert 0.98 < hf_after < 1.05

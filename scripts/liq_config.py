@@ -12,6 +12,10 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 RPC_URL          = os.getenv("RPC_URL", "")
 RPC_URL_FALLBACK = os.getenv("RPC_URL_FALLBACK", "https://rpc.ankr.com/eth")
+# Separate endpoint for eth_getLogs scans. Alchemy free tier caps getLogs at
+# 10 blocks; publicnode allows up to 50k. Indexer uses this for backfill/poll;
+# bot stays on RPC_URL for archive eth_call.
+LOGS_RPC         = os.getenv("LOGS_RPC", "https://ethereum-rpc.publicnode.com")
 CHAIN_ID         = int(os.getenv("CHAIN_ID", "1"))
 PRIVATE_KEY      = os.getenv("PRIVATE_KEY", "")
 
@@ -21,6 +25,7 @@ PRIVATE_KEY      = os.getenv("PRIVATE_KEY", "")
 MORPHO_BLUE      = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"
 MULTICALL3       = "0xcA11bde05977b3631167028862bE2a173976CA11"
 SWAP_ROUTER02    = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"  # UniV3 SwapRouter02
+CHAINLINK_ETH_USD = "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419"  # Chainlink ETH/USD feed (mainnet; overridden below per chain)
 
 # ---------------------------------------------------------------------------
 # Flash loan providers (prefer Morpho — free; Aave as fallback — 0.05% fee)
@@ -63,7 +68,31 @@ FLASHBOTS_TARGET_BLOCKS    = int(os.getenv("FLASHBOTS_TARGET_BLOCKS", "2"))
 # liquidation, so we don't seize more collateral than the pool can absorb
 # without the swap reverting on amountOutMinimum.
 # ---------------------------------------------------------------------------
-UNIV3_QUOTER_V2          = "0x61fFE014bA17989E743c5F6cB21bF9697530B21e"
+# Chain-specific addresses — keyed by CHAIN_ID.
+# IRM is Morpho Adaptive Curve IRM, deployed at the same CREATE2 address on all chains.
+# QuoterV2 uses Uniswap's canonical address on mainnet/Arbitrum; Base uses a different deployer.
+_CHAIN_ADDRS = {
+    1: {  # Mainnet
+        "chainlink_eth_usd": "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+        "univ3_quoter_v2":   "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+        "swap_router02":     "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+    },
+    8453: {  # Base
+        "chainlink_eth_usd": "0x71041dddad3595F9CEd3dCCFBe3D1F4b0a16Bb70",
+        "univ3_quoter_v2":   "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a",
+        "swap_router02":     "0x2626664c2603336E57B271c5C0b26F421741e481",
+    },
+    42161: {  # Arbitrum
+        "chainlink_eth_usd": "0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612",
+        "univ3_quoter_v2":   "0x61fFE014bA17989E743c5F6cB21bF9697530B21e",
+        "swap_router02":     "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45",
+    },
+}
+_ca = _CHAIN_ADDRS.get(CHAIN_ID, _CHAIN_ADDRS[1])
+CHAINLINK_ETH_USD = _ca["chainlink_eth_usd"]
+UNIV3_QUOTER_V2   = _ca["univ3_quoter_v2"]
+SWAP_ROUTER02     = _ca["swap_router02"]
+
 SWAP_DEPTH_SAFETY_BPS    = 150   # require quote_out ≥ flash_amount × 1.015 (1.5%)
 
 # ---------------------------------------------------------------------------
@@ -105,14 +134,16 @@ TOKEN_DECIMALS = {
 # ---------------------------------------------------------------------------
 # Swap paths: list of (token_in, fee, token_out) hops for UniV3 exactInput
 # ---------------------------------------------------------------------------
-MARKETS = {
+_IRM = "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC"  # Adaptive Curve IRM (same CREATE2 on all chains)
+
+_MAINNET_MARKETS = {
     "WBTC/USDC_86": {
         "label":            "WBTC/USDC 86% LLTV",
         "loan_token":       TOKENS["USDC"],
         "collateral_token": TOKENS["WBTC"],
         "oracle":           "0xDddd770BADd886dF3864029e4B377B5F6a2B6b83",
-        "irm":              "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC",
-        "lltv":             860_000_000_000_000_000,  # 0.86e18
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
         "loan_decimals":    6,
         "collateral_decimals": 8,
         "swap_path":        [(TOKENS["WBTC"], 3000, TOKENS["WETH"]),
@@ -123,48 +154,187 @@ MARKETS = {
         "loan_token":       TOKENS["USDC"],
         "collateral_token": TOKENS["wstETH"],
         "oracle":           "0x48F7E36EB6B826B2dF4B2E630B62Cd25e89E40e2",
-        "irm":              "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC",
+        "irm":              _IRM,
         "lltv":             860_000_000_000_000_000,
         "loan_decimals":    6,
         "collateral_decimals": 18,
         "swap_path":        [(TOKENS["wstETH"], 100,  TOKENS["WETH"]),
                              (TOKENS["WETH"],   500,  TOKENS["USDC"])],
     },
-    "cbETH/USDC_86": {
-        "label":            "cbETH/USDC 86% LLTV",
-        "loan_token":       TOKENS["USDC"],
-        "collateral_token": TOKENS["cbETH"],
-        "oracle":           "0x1C0b4537f13E2b5Ebf977aE7b74d7f2e1326c69E",
-        "irm":              "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC",
-        "lltv":             860_000_000_000_000_000,
-        "loan_decimals":    6,
-        "collateral_decimals": 18,
-        "swap_path":        [(TOKENS["cbETH"], 500, TOKENS["WETH"]),
-                             (TOKENS["WETH"],  500, TOKENS["USDC"])],
-    },
-    "USDC/WETH_915": {
-        "label":            "USDC/WETH 91.5% LLTV",
-        "loan_token":       TOKENS["WETH"],
-        "collateral_token": TOKENS["USDC"],
-        "oracle":           "0x48F7E36EB6B826B2dF4B2b18bF4bF3b8F1CcC1Ba",
-        "irm":              "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC",
-        "lltv":             915_000_000_000_000_000,  # 0.915e18
-        "loan_decimals":    18,
-        "collateral_decimals": 6,
-        "swap_path":        [(TOKENS["USDC"], 500, TOKENS["WETH"])],
-    },
+    # cbETH/USDC_86 permanently disabled: market was created with WBTC oracle (price() returns BTC/USD).
+    # USDC/WETH_915 permanently disabled: market does not exist on mainnet.
     "wstETH/WETH_945": {
         "label":            "wstETH/WETH 94.5% LLTV",
         "loan_token":       TOKENS["WETH"],
         "collateral_token": TOKENS["wstETH"],
         "oracle":           "0xbD60A6770b27E084E8617335ddE769241B0e71D8",
-        "irm":              "0x870aC11D48B15DB9a138Cf899d20F13F79Ba00BC",
-        "lltv":             945_000_000_000_000_000,  # 0.945e18
+        "irm":              _IRM,
+        "lltv":             945_000_000_000_000_000,
         "loan_decimals":    18,
         "collateral_decimals": 18,
         "swap_path":        [(TOKENS["wstETH"], 100, TOKENS["WETH"])],
     },
 }
+
+# ---------------------------------------------------------------------------
+# Base (chain 8453) markets — verified against Morpho API 2026-04-27
+# Token addresses differ from mainnet; WETH = 0x4200...0006 (native wrapper)
+# ---------------------------------------------------------------------------
+_BASE_WETH   = "0x4200000000000000000000000000000000000006"
+_BASE_USDC   = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+_BASE_cbBTC  = "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"
+_BASE_wstETH = "0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452"
+_BASE_weETH  = "0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A"
+_BASE_cbETH  = "0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22"
+
+_BASE_MARKETS = {
+    "cbBTC/USDC_86": {
+        "label":            "cbBTC/USDC 86% LLTV",
+        "loan_token":       _BASE_USDC,
+        "collateral_token": _BASE_cbBTC,
+        "oracle":           "0x663BECd10daE6C4A3Dcd89F1d76c1174199639B9",
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
+        "loan_decimals":    6,
+        "collateral_decimals": 8,
+        "swap_path":        [(_BASE_cbBTC, 3000, _BASE_WETH),
+                             (_BASE_WETH,  500,  _BASE_USDC)],
+    },
+    "WETH/USDC_86": {
+        "label":            "WETH/USDC 86% LLTV",
+        "loan_token":       _BASE_USDC,
+        "collateral_token": _BASE_WETH,
+        "oracle":           "0xFEa2D58cEfCb9fcb597723c6bAE66fFE4193aFE4",
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
+        "loan_decimals":    6,
+        "collateral_decimals": 18,
+        "swap_path":        [(_BASE_WETH, 500, _BASE_USDC)],
+    },
+    "wstETH/WETH_945": {
+        "label":            "wstETH/WETH 94.5% LLTV",
+        "loan_token":       _BASE_WETH,
+        "collateral_token": _BASE_wstETH,
+        "oracle":           "0x4A11590e5326138B514E08A9B52202D42077Ca65",
+        "irm":              _IRM,
+        "lltv":             945_000_000_000_000_000,
+        "loan_decimals":    18,
+        "collateral_decimals": 18,
+        "swap_path":        [(_BASE_wstETH, 100, _BASE_WETH)],
+    },
+    "weETH/WETH_945": {
+        "label":            "weETH/WETH 94.5% LLTV",
+        "loan_token":       _BASE_WETH,
+        "collateral_token": _BASE_weETH,
+        "oracle":           "0xcE629400c6AEdb64f087CAC40Ae6a382AEEef490",
+        "irm":              _IRM,
+        "lltv":             945_000_000_000_000_000,
+        "loan_decimals":    18,
+        "collateral_decimals": 18,
+        "swap_path":        [(_BASE_weETH, 500, _BASE_WETH)],
+    },
+    "cbETH/WETH_945": {
+        "label":            "cbETH/WETH 94.5% LLTV",
+        "loan_token":       _BASE_WETH,
+        "collateral_token": _BASE_cbETH,
+        "oracle":           "0xB03855Ad5AFD6B8db8091DD5551CAC4ed621d9E6",
+        "irm":              _IRM,
+        "lltv":             945_000_000_000_000_000,
+        "loan_decimals":    18,
+        "collateral_decimals": 18,
+        "swap_path":        [(_BASE_cbETH, 500, _BASE_WETH)],
+    },
+    "wstETH/USDC_86": {
+        "label":            "wstETH/USDC 86% LLTV",
+        "loan_token":       _BASE_USDC,
+        "collateral_token": _BASE_wstETH,
+        "oracle":           "0xD7A1abA119a236Fea5BBC5cAC6836465cbe9289A",
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
+        "loan_decimals":    6,
+        "collateral_decimals": 18,
+        "swap_path":        [(_BASE_wstETH, 100, _BASE_WETH),
+                             (_BASE_WETH,   500, _BASE_USDC)],
+    },
+}
+
+# ---------------------------------------------------------------------------
+# Arbitrum (chain 42161) markets — verified against Morpho API 2026-04-27
+# USDT0 = bridged Tether on Arbitrum (0xFd086b...), not mainnet USDT
+# ---------------------------------------------------------------------------
+_ARB_WETH   = "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1"
+_ARB_USDC   = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"
+_ARB_USDT0  = "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"
+_ARB_WBTC   = "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f"
+_ARB_wstETH = "0x5979D7b546E38E414F7E9822514be443A4800529"
+_ARB_weETH  = "0x35751007a407ca6FEFfE80b3cB397736D2cf4dbe"
+
+_ARB_MARKETS = {
+    "wstETH/USDC_86": {
+        "label":            "wstETH/USDC 86% LLTV",
+        "loan_token":       _ARB_USDC,
+        "collateral_token": _ARB_wstETH,
+        "oracle":           "0x8e02a9b9Cc29d783b2fCB71C3a72651B591cae31",
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
+        "loan_decimals":    6,
+        "collateral_decimals": 18,
+        "swap_path":        [(_ARB_wstETH, 100, _ARB_WETH),
+                             (_ARB_WETH,   500, _ARB_USDC)],
+    },
+    "WBTC/USDC_86": {
+        "label":            "WBTC/USDC 86% LLTV",
+        "loan_token":       _ARB_USDC,
+        "collateral_token": _ARB_WBTC,
+        "oracle":           "0x88193FcB705d29724A40Bb818eCAA47dD5F014d9",
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
+        "loan_decimals":    6,
+        "collateral_decimals": 8,
+        "swap_path":        [(_ARB_WBTC, 3000, _ARB_WETH),
+                             (_ARB_WETH,  500, _ARB_USDC)],
+    },
+    "weETH/USDC_86": {
+        "label":            "weETH/USDC 86% LLTV",
+        "loan_token":       _ARB_USDC,
+        "collateral_token": _ARB_weETH,
+        "oracle":           "0x4E49d73434a78866d217BE0B542CA868495CBc77",
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
+        "loan_decimals":    6,
+        "collateral_decimals": 18,
+        "swap_path":        [(_ARB_weETH, 500, _ARB_WETH),
+                             (_ARB_WETH,  500, _ARB_USDC)],
+    },
+    "WBTC/USDT0_86": {
+        "label":            "WBTC/USDT0 86% LLTV",
+        "loan_token":       _ARB_USDT0,
+        "collateral_token": _ARB_WBTC,
+        "oracle":           "0xEDcAE878827fc68B9bC9c700CA17c20F811b1612",
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
+        "loan_decimals":    6,
+        "collateral_decimals": 8,
+        "swap_path":        [(_ARB_WBTC, 3000, _ARB_WETH),
+                             (_ARB_WETH,  500, _ARB_USDT0)],
+    },
+    "weETH/USDT0_86": {
+        "label":            "weETH/USDT0 86% LLTV",
+        "loan_token":       _ARB_USDT0,
+        "collateral_token": _ARB_weETH,
+        "oracle":           "0xff135c74798c432B3172501a54fd56F85aA60A8A",
+        "irm":              _IRM,
+        "lltv":             860_000_000_000_000_000,
+        "loan_decimals":    6,
+        "collateral_decimals": 18,
+        "swap_path":        [(_ARB_weETH, 500, _ARB_WETH),
+                             (_ARB_WETH,  500, _ARB_USDT0)],
+    },
+}
+
+MARKETS = {1: _MAINNET_MARKETS, 8453: _BASE_MARKETS, 42161: _ARB_MARKETS}.get(
+    CHAIN_ID, _MAINNET_MARKETS
+)
 
 # ---------------------------------------------------------------------------
 # ABIs (minimal — only functions we call)

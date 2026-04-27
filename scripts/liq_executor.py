@@ -38,7 +38,7 @@ from liq_config import (
     UNIV3_QUOTER_ABI,
     SWAP_DEPTH_SAFETY_BPS,
 )
-from morpho_health import estimate_profit_usd, compute_liquidation_incentive
+from morpho_health import estimate_profit_usd, compute_liquidation_incentive, to_assets_up
 
 logger = logging.getLogger(__name__)
 
@@ -93,10 +93,13 @@ class LiqExecutor:
                 "USE_FLASHBOTS=1 but FLASHBOTS_AUTH_KEY is unset — "
                 "bundle submission will refuse and fall back per FLASHBOTS_FALLBACK_PUBLIC."
             )
-        # oracle address (lower) → list of populated Chainlink feed addresses (immutable getters)
-        self._oracle_feeds_cache: dict[str, list[str]] = {}
+        # oracle address (lower) → (feeds, recognized) where recognized=True if oracle
+        # exposes BASE_FEED_1/2 / QUOTE_FEED_1/2 (i.e. is a MorphoChainlinkOracleV2)
+        self._oracle_feeds_cache: dict[str, tuple[list[str], bool]] = {}
         # Pending bundles awaiting inclusion. Bot calls check_pending_bundles() each block.
         self._pending: list[PendingBundle] = []
+        # In-process nonce cache: increment on every signed tx, reset on confirmation/error
+        self._nonce: Optional[int] = None
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -135,6 +138,26 @@ class LiqExecutor:
             market["loan_decimals"],
             opp.eth_price_usd,
         )
+
+        # 3.3. Guard against zero-collateral positions (already liquidated / bad-debt
+        # where Morpho has zeroed out collateral). seize=0 would trigger InconsistentInput.
+        if opp.seized_assets <= 0 or opp.collateral <= 0:
+            logger.warning(
+                f"[{opp.market_key}] Skip {opp.borrower[:10]}: zero collateral or seize"
+            )
+            return None
+
+        # Detect bad-debt (collateral value < total borrowed). LIF ensures swap_out > repaid,
+        # so the flash loan still repays. Log for visibility; do not skip.
+        collat_loan_val = opp.collateral * opp.oracle_price // (10 ** 36)
+        borrowed_now = to_assets_up(
+            opp.borrow_shares, opp.total_borrow_assets, opp.total_borrow_shares
+        )
+        if collat_loan_val < borrowed_now:
+            logger.info(
+                f"[{opp.market_key}] Bad-debt position {opp.borrower[:10]}: "
+                f"collat_loan_val={collat_loan_val} borrowed={borrowed_now} (proceeding)"
+            )
 
         # 3.4. Cap seize by UniV3 pool depth so the swap can repay the flash loan.
         # If the pool can't absorb the requested seize, scale down; if even the
@@ -224,6 +247,8 @@ class LiqExecutor:
                     f"at block {receipt.get('blockNumber')} "
                     f"for {p.market_key}/{p.borrower[:10]}"
                 )
+                # Nonce cache is now stale (chain advanced or tx reverted)
+                self._nonce = None
                 mined.append(p)
             elif current_block > max(p.target_blocks) + 1:
                 logger.warning(
@@ -242,17 +267,28 @@ class LiqExecutor:
     # ------------------------------------------------------------------
 
     def _estimate_profit(self, opp: LiqOpportunity, market: dict) -> float:
-        lif = compute_liquidation_incentive(market["lltv"])
-        # Collateral price in USD: oracle gives loan/collateral ratio
-        # loan token price in USD estimated from eth_price (for WETH-denominated)
         loan_sym = self._addr_to_symbol(market["loan_token"])
-        collat_sym = self._addr_to_symbol(market["collateral_token"])
         loan_price = self._token_price_usd(loan_sym, opp.eth_price_usd)
-        collat_price = self._token_price_usd(collat_sym, opp.eth_price_usd)
+
+        # Derive collateral USD price from oracle rather than hardcoded ratios.
+        # oracle_price converts collateral_raw → loan_raw via: val = collat * oracle / 1e36.
+        # So 1 collateral token (10^collat_dec raw) = oracle/1e36 * 10^collat_dec loan_raw
+        #   = oracle/1e36 * 10^collat_dec / 10^loan_dec loan tokens * loan_price_usd.
+        if loan_price > 0 and opp.oracle_price > 0:
+            collat_price = (
+                opp.oracle_price
+                * (10 ** market["collateral_decimals"])
+                / (10 ** 36)
+                / (10 ** market["loan_decimals"])
+                * loan_price
+            )
+        else:
+            collat_sym = self._addr_to_symbol(market["collateral_token"])
+            collat_price = self._token_price_usd(collat_sym, opp.eth_price_usd)
 
         gas_usd = (opp.gas_price_wei * GAS_LIMIT_LIQUIDATE / 1e18) * opp.eth_price_usd
 
-        return estimate_profit_usd(
+        profit = estimate_profit_usd(
             seized_collateral    = opp.seized_assets,
             collateral_price_usd = collat_price,
             collateral_decimals  = market["collateral_decimals"],
@@ -264,6 +300,13 @@ class LiqExecutor:
             gas_cost_usd         = gas_usd,
         )
 
+        # Flashbots searchers bid ~30% of gross profit to builders via coinbase.transfer.
+        # Subtract that budget so we gate on net-of-bid profit, not gross.
+        if USE_FLASHBOTS:
+            profit *= 0.7
+
+        return profit
+
     def _send_transaction(
         self,
         market_params_tuple: tuple,
@@ -273,6 +316,22 @@ class LiqExecutor:
         swap_path: bytes,
         min_profit_raw: int,
     ) -> Optional[str]:
+        try:
+            latest = self.w3.eth.get_block("latest")
+            base_fee = latest["baseFeePerGas"]
+            priority_fee = Web3.to_wei(PRIORITY_FEE_GWEI, "gwei")
+            max_fee = base_fee * 2 + priority_fee
+            required_wei = max_fee * GAS_LIMIT_LIQUIDATE
+            balance = self.w3.eth.get_balance(self.account.address)
+            if balance < required_wei:
+                logger.warning(
+                    f"Insufficient ETH: have {balance / 1e18:.4f} ETH, "
+                    f"need {required_wei / 1e18:.4f} ETH for gas — skipping"
+                )
+                return None
+        except Exception as e:
+            logger.warning(f"Balance check failed ({e}); proceeding anyway")
+
         try:
             signed, current_block = self._build_signed_tx(
                 market_params_tuple, opp, seize, flash_amount, swap_path, min_profit_raw
@@ -306,6 +365,19 @@ class LiqExecutor:
             logger.error(f"Public mempool send failed: {e}")
             return None
 
+    def _dynamic_priority_fee_wei(self) -> int:
+        """p90 of last 20 blocks' priority tips; floor at PRIORITY_FEE_GWEI config."""
+        floor = Web3.to_wei(PRIORITY_FEE_GWEI, "gwei")
+        try:
+            history = self.w3.eth.fee_history(20, "latest", [90])
+            rewards = [r[0] for r in (history.get("reward") or []) if r and r[0] > 0]
+            if rewards:
+                p90 = sorted(rewards)[int(len(rewards) * 0.9)]
+                return max(floor, p90)
+        except Exception:
+            pass
+        return floor
+
     def _build_signed_tx(
         self,
         market_params_tuple: tuple,
@@ -315,10 +387,14 @@ class LiqExecutor:
         swap_path: bytes,
         min_profit_raw: int,
     ):
-        nonce = self.w3.eth.get_transaction_count(self.account.address)
+        if self._nonce is None:
+            self._nonce = self.w3.eth.get_transaction_count(self.account.address, "pending")
+        nonce = self._nonce
+        self._nonce += 1
+
         latest = self.w3.eth.get_block("latest")
         base_fee = latest["baseFeePerGas"]
-        priority_fee = Web3.to_wei(PRIORITY_FEE_GWEI, "gwei")
+        priority_fee = self._dynamic_priority_fee_wei()
         max_fee = base_fee * 2 + priority_fee
 
         tx = self.contract.functions.liquidate(
@@ -366,6 +442,10 @@ class LiqExecutor:
             logger.warning(f"eth_callBundle rejected tx {tx_hash_hex}: {sim_reason}")
             return None
 
+        # Submit to ALL target blocks intentionally (multi-block coverage).
+        # A liquidation opportunity that exists now is likely valid for the next
+        # FLASHBOTS_TARGET_BLOCKS blocks; submitting to each maximises inclusion
+        # probability without meaningful extra cost (the relay deduplicates).
         accepted_any = False
         for target in target_blocks:
             params = {"txs": [raw_tx_hex], "blockNumber": hex(target)}
@@ -485,14 +565,20 @@ class LiqExecutor:
 
     def _check_oracle_freshness(self, market: dict) -> tuple[bool, str]:
         oracle_addr = Web3.to_checksum_address(market["oracle"])
-        feeds = self._oracle_feeds_cache.get(oracle_addr.lower())
-        if feeds is None:
-            feeds = self._discover_oracle_feeds(oracle_addr)
-            self._oracle_feeds_cache[oracle_addr.lower()] = feeds
+        cached = self._oracle_feeds_cache.get(oracle_addr.lower())
+        if cached is None:
+            feeds, recognized = self._discover_oracle_feeds(oracle_addr)
+            self._oracle_feeds_cache[oracle_addr.lower()] = (feeds, recognized)
+        else:
+            feeds, recognized = cached
+
+        if not recognized:
+            # Oracle type unknown (not a MorphoChainlinkOracleV2): fail-closed.
+            return False, "unrecognized oracle type — cannot verify freshness"
 
         if not feeds:
-            # Oracle isn't a MorphoChainlinkOracleV2 (or all feeds are zero) — skip the check.
-            return True, "no chainlink feeds"
+            # Recognised oracle with all-zero feed addresses (e.g. a constant-price oracle).
+            return True, "all chainlink feeds zero-address"
 
         now = int(time.time())
         cutoff = now - ORACLE_HEARTBEAT_SECONDS
@@ -507,17 +593,23 @@ class LiqExecutor:
                 return False, f"feed {feed_addr[:10]} stale: age {age}s > {ORACLE_HEARTBEAT_SECONDS}s"
         return True, "ok"
 
-    def _discover_oracle_feeds(self, oracle_addr: str) -> list[str]:
+    def _discover_oracle_feeds(self, oracle_addr: str) -> tuple[list[str], bool]:
+        """
+        Returns (feeds, recognized) where recognized=True iff at least one
+        BASE_FEED_*/QUOTE_FEED_* getter succeeded (i.e. it's a MorphoChainlinkOracleV2).
+        """
         oracle = self.w3.eth.contract(address=oracle_addr, abi=MORPHO_ORACLE_FEEDS_ABI)
         feeds: list[str] = []
+        recognized = False
         for getter in ("BASE_FEED_1", "BASE_FEED_2", "QUOTE_FEED_1", "QUOTE_FEED_2"):
             try:
                 addr = oracle.functions[getter]().call()
+                recognized = True
+                if int(addr, 16) != 0:
+                    feeds.append(Web3.to_checksum_address(addr))
             except Exception:
                 continue
-            if int(addr, 16) != 0:
-                feeds.append(Web3.to_checksum_address(addr))
-        return feeds
+        return feeds, recognized
 
     @staticmethod
     def _compute_lif_wad(lltv: int) -> int:

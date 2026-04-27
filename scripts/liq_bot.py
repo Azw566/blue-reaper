@@ -25,6 +25,7 @@ sys.path.insert(0, str(_HERE))
 from liq_config import (
     RPC_URL,
     RPC_URL_FALLBACK,
+    LOGS_RPC,
     CHAIN_ID,
     MORPHO_BLUE,
     MULTICALL3,
@@ -32,6 +33,9 @@ from liq_config import (
     ORACLE_ABI,
     IRM_ABI,
     MARKETS,
+    CHAINLINK_ETH_USD,
+    CHAINLINK_AGGREGATOR_ABI,
+    USE_FLASHBOTS,
 )
 from morpho_health import (
     accrue_interest,
@@ -58,7 +62,7 @@ LIQUIDATOR_ADDRESS = os.getenv("LIQUIDATOR_ADDRESS", "")
 LIQUIDATOR_ABI_PATH = _HERE.parent / "out" / "MorphoLiquidator.sol" / "MorphoLiquidator.json"
 
 HF_TRIGGER      = 0.999   # liquidate when HF drops below this (slightly below 1.0 for rounding)
-POLL_INTERVAL   = 0.5     # seconds between block polls when using polling fallback
+POLL_INTERVAL   = 3.0     # seconds between block polls (mainnet ~12s blocks; 3s = 4 polls/block)
 ETH_PRICE_USD   = 3000.0  # fallback if no price feed available
 
 # Multicall3 ABI — aggregate3 only
@@ -87,6 +91,7 @@ MULTICALL3_ABI = [
 class LiqBot:
     def __init__(self):
         self.w3 = self._connect()
+        self.logs_w3 = self._connect_logs()
         self.running = False
 
         self.morpho = self.w3.eth.contract(
@@ -98,7 +103,7 @@ class LiqBot:
             abi=MULTICALL3_ABI,
         )
 
-        self.indexer = MorphoIndexer(self.w3)
+        self.indexer = MorphoIndexer(self.w3, logs_w3=self.logs_w3)
 
         liq_abi = self._load_liquidator_abi()
         self.executor = LiqExecutor(self.w3, LIQUIDATOR_ADDRESS, liq_abi) if LIQUIDATOR_ADDRESS else None
@@ -129,7 +134,7 @@ class LiqBot:
     def start(self):
         if not LIQUIDATOR_ADDRESS:
             logger.warning("LIQUIDATOR_ADDRESS not set — will detect but not execute")
-        if not os.getenv("FLASHBOTS_AUTH_KEY"):
+        if USE_FLASHBOTS and not os.getenv("FLASHBOTS_AUTH_KEY"):
             logger.warning(
                 "FLASHBOTS_AUTH_KEY not set — transactions will be public-mempool visible "
                 "(sandwich risk). Set this before running on mainnet."
@@ -149,6 +154,7 @@ class LiqBot:
     def _handle_stop(self, *_):
         logger.info("Shutdown signal received")
         self.running = False
+        self.indexer.save_snapshot()
 
     # ------------------------------------------------------------------
     # Main loop
@@ -451,23 +457,26 @@ class LiqBot:
         return Web3.keccak(encoded)
 
     def _estimate_eth_price(self, market_states: dict) -> float:
-        """Derive ETH price from wstETH/WETH oracle (it's near 1:1 in ETH terms)."""
-        state = market_states.get("wstETH/WETH_945")
-        if state:
-            oracle_price, _, _ = state
-            if oracle_price > 0:
-                # wstETH/WETH oracle: price ≈ 1.05e36 (wstETH premium over ETH)
-                # Not useful for USD; fall through to USDC markets
-                pass
-        # Try wstETH/USDC — oracle_price = USDC per wstETH * 1e36 / 1e(18-6+18)
-        # simplified: oracle_price / 1e24 ≈ price in USDC/wstETH
+        """Read ETH/USD from Chainlink; fall back to oracle-derived price."""
+        try:
+            agg = self.w3.eth.contract(
+                address=Web3.to_checksum_address(CHAINLINK_ETH_USD),
+                abi=CHAINLINK_AGGREGATOR_ABI,
+            )
+            _, answer, _, updated_at, _ = agg.functions.latestRoundData().call()
+            if answer > 0 and (time.time() - updated_at) < 3600:
+                return float(answer) / 1e8  # Chainlink ETH/USD: 8 decimals
+        except Exception as e:
+            logger.warning(f"Chainlink ETH/USD read failed: {e}")
+
+        # Fallback: derive from wstETH/USDC oracle (oracle_price / 1e24 ≈ USDC/wstETH)
         state = market_states.get("wstETH/USDC_86")
         if state:
             oracle_price, _, _ = state
             if oracle_price > 0:
                 price = oracle_price / (10 ** 24)
                 if 100 < price < 100_000:
-                    return price / 1.05  # remove wstETH premium for ETH price
+                    return price / 1.05  # approximate ETH price from wstETH/USDC
         return 0.0
 
     def _load_liquidator_abi(self) -> list:
@@ -490,6 +499,23 @@ class LiqBot:
             except Exception:
                 pass
         raise RuntimeError("Could not connect to any RPC endpoint")
+
+    def _connect_logs(self) -> Web3:
+        """
+        Separate Web3 instance for eth_getLogs. Defaults to publicnode (50k
+        block cap); main RPC (Alchemy) caps at 10 on free tier.
+        Falls back to main w3 if LOGS_RPC unreachable.
+        """
+        if not LOGS_RPC:
+            return self.w3
+        try:
+            w3 = Web3(Web3.HTTPProvider(LOGS_RPC, request_kwargs={"timeout": 10}))
+            if w3.is_connected():
+                logger.info(f"Connected logs RPC to {LOGS_RPC[:40]}...")
+                return w3
+        except Exception as e:
+            logger.warning(f"LOGS_RPC unreachable ({e}); falling back to main RPC")
+        return self.w3
 
 
 # ---------------------------------------------------------------------------
