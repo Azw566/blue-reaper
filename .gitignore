@@ -3,6 +3,10 @@
 .env.*
 !.env.example
 
+# Claude
+CLAUDE.md
+ISSUES.md
+
 # Foundry
 out/
 cache/
